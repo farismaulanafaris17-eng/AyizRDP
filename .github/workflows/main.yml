@@ -1,0 +1,64 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Enable RDP & Optimize
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+          Restart-Service TermService -Force
+
+      - name: Create Secure Windows User
+        run: |
+          $USERNAME="AyizRDP"
+          Add-Type -AssemblyName System.Security
+          $password = [System.Web.Security.Membership]::GeneratePassword(12,2)
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name $USERNAME -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $USERNAME
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $USERNAME
+          echo "RDP_USER=$USERNAME" >> $env:GITHUB_ENV
+          echo "RDP_PASS=$password" >> $env:GITHUB_ENV
+
+      - name: Firewall (Tailscale Only)
+        run: |
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" | Out-Null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
+
+      - name: Install Tailscale
+        run: |
+          $url="https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $path="$env:TEMP\tailscale.msi"
+          Invoke-WebRequest $url -OutFile $path
+          Start-Process msiexec.exe -ArgumentList "/i `"$path`" /quiet /norestart" -Wait
+          Remove-Item $path -Force
+
+      - name: Connect Tailscale
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=rdp-vps-$env:GITHUB_RUN_ID
+          $tsip = $null
+          for ($i=0; $i -lt 10; $i++) {
+              $tsip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              if ($tsip) { break }
+              Start-Sleep 5
+          }
+          echo "TAILSCALE_IP=$tsip" >> $env:GITHUB_ENV
+
+      - name: Show RDP Info
+        run: |
+          Write-Host "==== RDP ACCESS ===="
+          Write-Host "IP      : $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: $env:RDP_PASS"
+          Write-Host "===================="
